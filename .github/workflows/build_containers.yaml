@@ -17,7 +17,7 @@ on:
 
 env:
   REGISTRY_USER: ${{ secrets.QUAY_USER }}
-  IMAGE_REGISTRY: quay.io/prsurve
+  IMAGE_REGISTRY: quay.io/ocsci
   REGISTRY_PASSWORD: ${{ secrets.QUAY_SECRET }}
   # Allowed labels to trigger container builds on open PRs
   BUILD_LABEL_IMAGE: "build-image"
