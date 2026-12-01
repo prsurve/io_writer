@@ -155,10 +155,10 @@ def init_database_and_table():
                 except Exception as mig_err:
                     logger.debug(f"Schema migration note: {mig_err}")
 
-            # Create dataviewer user for data-viewer web interface
+            # Create read-only dataviewer user for data-viewer web interface
             try:
                 cursor.execute("CREATE USER IF NOT EXISTS 'dataviewer'@'%' IDENTIFIED BY 'dataviewer'")
-                cursor.execute(f"GRANT ALL PRIVILEGES ON `{DB_NAME}`.* TO 'dataviewer'@'%'")
+                cursor.execute(f"GRANT SELECT ON `{DB_NAME}`.* TO 'dataviewer'@'%'")
                 cursor.execute("FLUSH PRIVILEGES")
             except Exception as u_err:
                 logger.debug(f"User creation note: {u_err}")
