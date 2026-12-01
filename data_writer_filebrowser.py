@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import random
+import secrets
 import signal
 import socket
 import subprocess
@@ -11,6 +12,7 @@ import sys
 import tempfile
 import time
 from datetime import datetime, timezone, timedelta
+
 try:
     from faker import Faker
     fake = Faker()
@@ -34,6 +36,9 @@ logging.basicConfig(
     stream=sys.stdout,
 )
 logger = logging.getLogger("filebrowser-rdr-writer")
+
+# Unique writer identity per pod
+WRITER_ID = os.environ.get("WRITER_ID") or socket.gethostname() or f"writer-{secrets.token_hex(4)}"
 CONFIG_PATH = os.getenv("CONFIG_PATH", "/config")
 stop_requested = False
 
@@ -225,7 +230,7 @@ def download_and_verify_checksum(remote_path, expected_sha256, token):
         return False
 
 
-def create_payload_file(file_path, size_mb, seq_id):
+def create_payload_file(file_path, size_mb, writer_id, seq_id):
     """
     Generates binary file with structured header and calculates SHA-256 hash.
     """
@@ -234,6 +239,7 @@ def create_payload_file(file_path, size_mb, seq_id):
     hasher = hashlib.sha256()
 
     header = json.dumps({
+        "writer_id": writer_id,
         "seq_id": seq_id,
         "timestamp": now_utc,
         "host": host_name,
@@ -274,11 +280,11 @@ def upload_cycle(token, state, config):
     delay_sec = int(config["UPLOAD_DELAY_SEC"])
     verify_download = config["VERIFY_DOWNLOAD"]
 
-    folder_prefix = f"rdr_dataset_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}_{fake.word()}"
+    folder_prefix = f"rdr_dataset_{WRITER_ID}_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}"
     create_remote_folder(folder_prefix, token)
 
     end_time = datetime.now(timezone.utc) + timedelta(minutes=upload_minutes)
-    logger.info(f"🚀 Starting upload cycle in remote folder '{folder_prefix}' for {upload_minutes} min(s)...")
+    logger.info(f"🚀 Writer '{WRITER_ID}' starting upload cycle in remote folder '{folder_prefix}' for {upload_minutes} min(s)...")
 
     while datetime.now(timezone.utc) < end_time and not stop_requested:
         config.update(load_config())
@@ -286,11 +292,11 @@ def upload_cycle(token, state, config):
         current_seq = state["seq_id"]
 
         size_mb = random.randint(min_mb, max_mb)
-        tmp_filename = f"payload_seq{current_seq:06d}_{fake.word()}.bin"
+        tmp_filename = f"payload_{WRITER_ID}_seq{current_seq:06d}_{fake.word()}.bin"
         tmp_filepath = os.path.join(tempfile.gettempdir(), tmp_filename)
 
         # Generate file and calculate SHA-256
-        sha256_hash, bytes_written = create_payload_file(tmp_filepath, size_mb, current_seq)
+        sha256_hash, bytes_written = create_payload_file(tmp_filepath, size_mb, WRITER_ID, current_seq)
 
         start_upload_t = time.perf_counter()
         code = upload_remote_file(tmp_filepath, folder_prefix, token)
@@ -321,6 +327,7 @@ def upload_cycle(token, state, config):
 
             state["last_successful_upload_time"] = upload_success_time
             state["uploaded_records"].append({
+                "writer_id": WRITER_ID,
                 "seq_id": current_seq,
                 "remote_path": f"{folder_prefix}/{tmp_filename}",
                 "sha256": sha256_hash,
@@ -328,7 +335,7 @@ def upload_cycle(token, state, config):
             })
 
             logger.info(
-                f"[RPO-WRITE-SUCCESS] seq_id={current_seq} | "
+                f"[RPO-WRITE-SUCCESS] writer={WRITER_ID} | seq_id={current_seq} | "
                 f"file={tmp_filename} ({size_mb} MB) | "
                 f"sha256={sha256_hash[:16]}... | "
                 f"duration={upload_duration:.2f}s | HTTP {code}"
@@ -369,7 +376,7 @@ def upload_cycle(token, state, config):
 # Main Loop
 # ─────────────────────────────────────────────
 if __name__ == "__main__":
-    logger.info(f"🌐 FileBrowser RDR Data Writer starting. Target: {BASE_URL}")
+    logger.info(f"🌐 FileBrowser RDR Data Writer starting as '{WRITER_ID}'. Target: {BASE_URL}")
     config = load_config()
 
     state = {
@@ -423,6 +430,6 @@ if __name__ == "__main__":
         break
 
     logger.info(
-        f"🛑 FileBrowser Data Writer stopped cleanly. Total uploaded={len(state['uploaded_records'])}, "
+        f"🛑 FileBrowser Data Writer '{WRITER_ID}' stopped cleanly. Total uploaded={len(state['uploaded_records'])}, "
         f"last_seq_id={state['seq_id']}"
     )

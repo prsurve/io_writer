@@ -10,6 +10,7 @@ import string
 import sys
 import time
 from datetime import datetime, timezone
+
 try:
     from faker import Faker
     fake = Faker()
@@ -25,6 +26,7 @@ except ImportError:
         def latitude(self): return "40.7128"
         def longitude(self): return "-74.0060"
     fake = FakeFallback()
+
 import mysql.connector
 from mysql.connector import errorcode
 
@@ -40,7 +42,7 @@ logging.basicConfig(
 logger = logging.getLogger("mysql-rdr-writer")
 
 # ─────────────────────────────────────────────
-# Configuration
+# Configuration & Pod Identity
 # ─────────────────────────────────────────────
 DB_USER = os.environ.get("MYSQL_DB_USER", "root")
 DB_PASSWORD = os.environ.get("MYSQL_DB_PASSWORD", "")
@@ -48,6 +50,9 @@ DB_HOST = os.environ.get("MYSQL_DB_HOST", "localhost")
 DB_PORT = int(os.environ.get("MYSQL_DB_PORT", 3306))
 DB_NAME = os.environ.get("MYSQL_DB_NAME", "mydatabase")
 DB_TABLE_NAME = os.environ.get("MYSQL_DB_TABLE_NAME", "WORKLOAD")
+
+# Unique writer identity per pod (e.g. pod name from hostname or env)
+WRITER_ID = os.environ.get("WRITER_ID") or socket.gethostname() or f"writer-{secrets.token_hex(4)}"
 
 WRITE_INTERVAL_SEC = float(os.environ.get("WRITE_INTERVAL_SEC", "2.0"))
 VERIFY_INTERVAL_SEC = float(os.environ.get("VERIFY_INTERVAL_SEC", "30.0"))
@@ -90,8 +95,8 @@ def get_db_connection(database=None, connect_timeout=5):
 
 
 def init_database_and_table():
-    """Idempotently initializes the database and workload table schema."""
-    logger.info(f"Connecting to MySQL host={DB_HOST}:{DB_PORT} to ensure database '{DB_NAME}' exists...")
+    """Idempotently initializes the database and workload table schema with multi-pod support."""
+    logger.info(f"Connecting to MySQL host={DB_HOST}:{DB_PORT} as writer '{WRITER_ID}' to ensure database '{DB_NAME}' exists...")
     while not stop_requested:
         try:
             conn = get_db_connection(database=None)
@@ -110,9 +115,13 @@ def init_database_and_table():
         try:
             conn = get_db_connection(database=DB_NAME)
             cursor = conn.cursor()
+
+            # Create table with composite uniqueness (writer_id, seq_id) for multi-pod scalability
             create_table_sql = f"""
             CREATE TABLE IF NOT EXISTS `{DB_TABLE_NAME}` (
-                seq_id BIGINT NOT NULL PRIMARY KEY,
+                id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+                writer_id VARCHAR(120) NOT NULL,
+                seq_id BIGINT NOT NULL,
                 client_timestamp VARCHAR(35) NOT NULL,
                 checksum CHAR(64) NOT NULL,
                 data LONGTEXT NOT NULL,
@@ -127,26 +136,43 @@ def init_database_and_table():
                 latitude VARCHAR(50) NOT NULL,
                 longitude VARCHAR(50) NOT NULL,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE KEY uk_writer_seq (writer_id, seq_id),
                 INDEX idx_created_at (created_at)
             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
             """
             cursor.execute(create_table_sql)
+
+            # Check if existing table needs schema migration (e.g. from previous single-pod schema)
+            cursor.execute(f"SHOW COLUMNS FROM `{DB_TABLE_NAME}`")
+            columns = [col[0] for col in cursor.fetchall()]
+            if "writer_id" not in columns:
+                logger.info(f"Migrating table '{DB_TABLE_NAME}' schema to support multi-pod writer_id...")
+                try:
+                    cursor.execute(f"ALTER TABLE `{DB_TABLE_NAME}` ADD COLUMN writer_id VARCHAR(120) NOT NULL DEFAULT 'legacy_writer'")
+                    cursor.execute(f"ALTER TABLE `{DB_TABLE_NAME}` DROP PRIMARY KEY, ADD PRIMARY KEY (id)")
+                    cursor.execute(f"ALTER TABLE `{DB_TABLE_NAME}` ADD UNIQUE KEY uk_writer_seq (writer_id, seq_id)")
+                except Exception as mig_err:
+                    logger.debug(f"Schema migration note: {mig_err}")
+
             conn.commit()
             cursor.close()
             conn.close()
-            logger.info(f"✅ Table '{DB_TABLE_NAME}' schema verified with seq_id and SHA-256 checksum.")
+            logger.info(f"✅ Table '{DB_TABLE_NAME}' schema verified with (writer_id, seq_id) and SHA-256 checksum.")
             break
         except mysql.connector.Error as err:
             logger.warning(f"[AVAILABILITY] Waiting for MySQL table creation: {err}. Retrying in 3s...")
             time.sleep(3)
 
 
-def get_latest_sequence_id():
-    """Fetches the highest sequence ID stored to guarantee monotonic progression across restarts."""
+def get_latest_sequence_id(writer_id):
+    """Fetches the highest sequence ID stored for this specific writer_id."""
     try:
         conn = get_db_connection(database=DB_NAME)
         cursor = conn.cursor()
-        cursor.execute(f"SELECT COALESCE(MAX(seq_id), 0) FROM `{DB_TABLE_NAME}`")
+        cursor.execute(
+            f"SELECT COALESCE(MAX(seq_id), 0) FROM `{DB_TABLE_NAME}` WHERE writer_id = %s",
+            (writer_id,),
+        )
         result = cursor.fetchone()
         cursor.close()
         conn.close()
@@ -154,20 +180,21 @@ def get_latest_sequence_id():
             return int(result[0])
         return 0
     except Exception as e:
-        logger.warning(f"Could not retrieve latest sequence ID: {e}. Starting sequence from 0.")
+        logger.warning(f"Could not retrieve latest sequence ID for {writer_id}: {e}. Starting from 0.")
         return 0
 
 
 # ─────────────────────────────────────────────
 # Data Generation & Checksum
 # ─────────────────────────────────────────────
-def generate_workload_record(seq_id):
+def generate_workload_record(writer_id, seq_id):
     """Generates a structured record with a deterministic SHA-256 checksum."""
     now_utc = datetime.now(timezone.utc).isoformat()
     random_payload = "".join(secrets.choice(string.ascii_letters + string.digits) for _ in range(32))
     host_name = socket.gethostname()
 
     record_fields = {
+        "writer_id": writer_id,
         "seq_id": seq_id,
         "client_timestamp": now_utc,
         "data": random_payload,
@@ -185,10 +212,11 @@ def generate_workload_record(seq_id):
 
     # Deterministic string representation for SHA-256 hash
     hash_str = (
-        f"{record_fields['seq_id']}|{record_fields['client_timestamp']}|{record_fields['data']}|"
-        f"{record_fields['host']}|{record_fields['first_name']}|{record_fields['last_name']}|"
-        f"{record_fields['email']}|{record_fields['zipcode']}|{record_fields['city']}|"
-        f"{record_fields['country']}|{record_fields['birthdate']}|{record_fields['latitude']}|{record_fields['longitude']}"
+        f"{record_fields['writer_id']}|{record_fields['seq_id']}|{record_fields['client_timestamp']}|"
+        f"{record_fields['data']}|{record_fields['host']}|{record_fields['first_name']}|"
+        f"{record_fields['last_name']}|{record_fields['email']}|{record_fields['zipcode']}|"
+        f"{record_fields['city']}|{record_fields['country']}|{record_fields['birthdate']}|"
+        f"{record_fields['latitude']}|{record_fields['longitude']}"
     )
     checksum = hashlib.sha256(hash_str.encode("utf-8")).hexdigest()
     record_fields["checksum"] = checksum
@@ -198,9 +226,9 @@ def generate_workload_record(seq_id):
 # ─────────────────────────────────────────────
 # Integrity & Data Loss Verification Routine
 # ─────────────────────────────────────────────
-def verify_integrity(conn):
+def verify_integrity(conn, writer_id):
     """
-    Checks recent rows for:
+    Checks recent rows for this pod's writer_id:
     1. Data corruption (recomputes SHA-256 checksums).
     2. Data loss / sequence gaps.
     """
@@ -208,13 +236,15 @@ def verify_integrity(conn):
         cursor = conn.cursor(dictionary=True)
         cursor.execute(
             f"""
-            SELECT seq_id, client_timestamp, checksum, data, host,
+            SELECT writer_id, seq_id, client_timestamp, checksum, data, host,
                    first_name, last_name, email, zipcode, city, country,
                    birthdate, latitude, longitude
             FROM `{DB_TABLE_NAME}`
+            WHERE writer_id = %s
             ORDER BY seq_id DESC
             LIMIT 100
-            """
+            """,
+            (writer_id,),
         )
         rows = cursor.fetchall()
         cursor.close()
@@ -225,8 +255,8 @@ def verify_integrity(conn):
         corrupted_count = 0
         for r in rows:
             expected_hash_str = (
-                f"{r['seq_id']}|{r['client_timestamp']}|{r['data']}|"
-                f"{r['host']}|{r['first_name']}|{r['last_name']}|"
+                f"{r['writer_id']}|{r['seq_id']}|{r['client_timestamp']}|"
+                f"{r['data']}|{r['host']}|{r['first_name']}|{r['last_name']}|"
                 f"{r['email']}|{r['zipcode']}|{r['city']}|"
                 f"{r['country']}|{r['birthdate']}|{r['latitude']}|{r['longitude']}"
             )
@@ -234,14 +264,14 @@ def verify_integrity(conn):
             if calculated_checksum != r["checksum"]:
                 corrupted_count += 1
                 logger.error(
-                    f"[DATA-CORRUPTION] ❌ Checksum mismatch at seq_id={r['seq_id']}! "
+                    f"[DATA-CORRUPTION] ❌ Checksum mismatch at writer={writer_id} seq_id={r['seq_id']}! "
                     f"Stored={r['checksum']} != Calculated={calculated_checksum}"
                 )
 
         if corrupted_count == 0:
-            logger.info(f"[CORRUPTION-CHECK] ✅ Verified {len(rows)} recent records. 0 corrupted (SHA-256 matched).")
+            logger.info(f"[CORRUPTION-CHECK] ✅ Verified {len(rows)} recent records for writer '{writer_id}'. 0 corrupted (SHA-256 matched).")
 
-        # Gap detection across the verified window
+        # Gap detection across the verified window for this pod
         seq_ids = sorted([r["seq_id"] for r in rows])
         missing_seqs = []
         for i in range(len(seq_ids) - 1):
@@ -250,12 +280,12 @@ def verify_integrity(conn):
 
         if missing_seqs:
             logger.warning(
-                f"[DATA-LOSS] ⚠️ Detected {len(missing_seqs)} missing sequence ID(s) in window [{seq_ids[0]}..{seq_ids[-1]}]: "
+                f"[DATA-LOSS] ⚠️ Writer '{writer_id}' detected {len(missing_seqs)} missing sequence ID(s) in window [{seq_ids[0]}..{seq_ids[-1]}]: "
                 f"{missing_seqs[:10]}{'...' if len(missing_seqs) > 10 else ''}"
             )
         else:
             logger.info(
-                f"[DATA-LOSS-CHECK] ✅ Sequences [{seq_ids[0]}..{seq_ids[-1]}] are continuous with 0 gaps."
+                f"[DATA-LOSS-CHECK] ✅ Writer '{writer_id}' sequences [{seq_ids[0]}..{seq_ids[-1]}] are continuous with 0 gaps."
             )
 
     except Exception as e:
@@ -268,8 +298,8 @@ def verify_integrity(conn):
 def run_workload():
     init_database_and_table()
 
-    seq_id = get_latest_sequence_id()
-    logger.info(f"Starting write workload from seq_id={seq_id + 1}")
+    seq_id = get_latest_sequence_id(WRITER_ID)
+    logger.info(f"Starting write workload for writer '{WRITER_ID}' from seq_id={seq_id + 1}")
 
     conn = None
     outage_start = None
@@ -278,10 +308,10 @@ def run_workload():
 
     insert_sql = f"""
     INSERT INTO `{DB_TABLE_NAME}` (
-        seq_id, client_timestamp, checksum, data, host,
+        writer_id, seq_id, client_timestamp, checksum, data, host,
         first_name, last_name, email, zipcode, city, country,
         birthdate, latitude, longitude
-    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
     """
 
     while not stop_requested:
@@ -300,8 +330,9 @@ def run_workload():
 
         # Execute write
         seq_id += 1
-        record = generate_workload_record(seq_id)
+        record = generate_workload_record(WRITER_ID, seq_id)
         val = (
+            record["writer_id"],
             record["seq_id"],
             record["client_timestamp"],
             record["checksum"],
@@ -346,7 +377,7 @@ def run_workload():
             last_successful_write_time = write_success_time
 
             logger.info(
-                f"[RPO-WRITE-SUCCESS] seq_id={record['seq_id']} | "
+                f"[RPO-WRITE-SUCCESS] writer={WRITER_ID} | seq_id={record['seq_id']} | "
                 f"timestamp={record['client_timestamp']} | "
                 f"checksum={record['checksum'][:16]}... | "
                 f"latency={latency_ms:.2f}ms | "
@@ -355,22 +386,42 @@ def run_workload():
 
             # Periodic integrity verification
             if ENABLE_VERIFICATION and (time.time() - last_verified_time >= VERIFY_INTERVAL_SEC):
-                verify_integrity(conn)
+                verify_integrity(conn, WRITER_ID)
                 last_verified_time = time.time()
 
             time.sleep(WRITE_INTERVAL_SEC)
 
-        except (mysql.connector.Error, Exception) as err:
-            # Rollback sequence ID so next attempt retries the same sequence
+        except mysql.connector.Error as err:
+            if err.errno == errorcode.ER_DUP_ENTRY:
+                # Sequence collision: re-sync sequence ID from database to resume seamlessly
+                logger.warning(f"Duplicate entry detected for seq_id={seq_id}. Re-syncing sequence ID from DB...")
+                seq_id = get_latest_sequence_id(WRITER_ID)
+            else:
+                seq_id -= 1  # Rollback sequence ID so next attempt retries the same sequence
+                if outage_start is None:
+                    outage_start = datetime.now(timezone.utc)
+                    logger.warning(
+                        f"[RTO-OUTAGE-START] ⚠️ Write failed at {outage_start.isoformat()}: {err}"
+                    )
+                else:
+                    logger.warning(f"[AVAILABILITY] Write attempt failed during outage: {err}")
+
+                try:
+                    if conn:
+                        conn.close()
+                except Exception:
+                    pass
+                conn = None
+
+            time.sleep(min(WRITE_INTERVAL_SEC, 3.0))
+
+        except Exception as err:
             seq_id -= 1
             if outage_start is None:
                 outage_start = datetime.now(timezone.utc)
-                logger.warning(
-                    f"[RTO-OUTAGE-START] ⚠️ Write failed at {outage_start.isoformat()}: {err}"
-                )
+                logger.warning(f"[RTO-OUTAGE-START] ⚠️ Unexpected error at {outage_start.isoformat()}: {err}")
             else:
-                logger.warning(f"[AVAILABILITY] Write attempt failed during outage: {err}")
-
+                logger.warning(f"[AVAILABILITY] Error during outage: {err}")
             try:
                 if conn:
                     conn.close()
@@ -386,7 +437,7 @@ def run_workload():
         except Exception:
             pass
     logger.info(
-        f"🛑 MySQL Data Writer stopped cleanly. Last acknowledged seq_id={seq_id}, "
+        f"🛑 MySQL Data Writer '{WRITER_ID}' stopped cleanly. Last acknowledged seq_id={seq_id}, "
         f"last_write_utc={last_successful_write_time.isoformat() if last_successful_write_time else 'N/A'}"
     )
 
